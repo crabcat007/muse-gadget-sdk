@@ -8,9 +8,16 @@ USB-C port.
 
 Tab5 units ship with three display revisions — ILI9881C with a separate
 GT911 touch, and the ST7123 and ST7121 TDDI parts with integrated touch.
-The BSP probes the touch controller at boot and selects the panel driver
-and timings to match, so one firmware serves all three. The boot log
-names the revision it found.
+The BSP probes the touch controller at boot and selects the panel driver,
+timings and touch driver to match (the GT911's, or the ST7123's for both
+ST712x parts), and Muse reads touch through that driver, so one firmware
+serves all three. The boot log names the revision it found. Touch read
+through the BSP's driver is built, not yet run on any revision.
+
+Touch is polled on a task of its own, whatever the controller's interrupt
+line says (the ST7123's goes high between reports with a finger held), and
+a finger counts as lifted once polls have found none for 60 ms, so a tap
+is reported at its length.
 
 There is no talk key: the power button belongs to the board's PMS150G
 power MCU (single click on, double click off, hold for download mode).
@@ -53,8 +60,13 @@ slave firmware version first.
 
 The NP-F550 pack (2S, 2000 mAh) charges through the IP2326 when a
 battery is in the bay; the board enables charging at boot only when the
-INA226 gauge sees one. Settings shows the percentage from the gauge's
-voltage, and Muse powers off cleanly at 6.2 V. The power-off pulse goes
+INA226 gauge sees one, and turns it off otherwise. Settings shows the
+percentage from the gauge's voltage. Charging is read from the gauge's
+current, as M5Unified reads it (the IP2326's status line marks only some
+charge stages), and USB power from the pack not discharging: on USB the
+pack charges or rests. Display > Sleep when charged uses the battery
+percentage (charged at 90 %). There is no automatic low-battery shutdown
+until the reading is checked against a meter. The power-off pulse goes
 through the second IO expander to the PMS150G; the power button turns
 the Tab5 back on.
 

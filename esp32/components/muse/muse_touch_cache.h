@@ -17,7 +17,7 @@
 #pragma once
 
 /* A touch panel polled on a task of its own, whose LVGL read returns the last poll (the SPD2010 boards: S3 1.46,
- * SenseCAP Watcher). Some polls find no report though the finger is still down, so the finger counts as lifted only
+ * SenseCAP Watcher; the M5Stack Tab5). Some polls find no report though the finger is still down, so the finger counts as lifted only
  * once polls that worked have come back empty for lift_ms, from the first of them, none more than lift_ms / 2 after the
  * one before (a gap in the polls, or a poll that failed, is no empty time: the empty polls start again). Before the
  * first poll, after a pause, after a poll that failed and after a stall (no poll for longer than lift_ms) nothing is

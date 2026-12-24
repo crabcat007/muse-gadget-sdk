@@ -20,9 +20,11 @@
  * for Wi-Fi and BLE over SDIO (ESP-Hosted). The panel ships in three
  * revisions (ILI9881C + GT911, ST7123 TDDI, ST7121 TDDI); Espressif's BSP
  * (espressif/m5stack_tab5) probes the touch controller at boot and picks
- * the panel driver, DPI timings and touch driver to match, so this board
- * drives the display through the BSP's low-level handles and LVGL through
- * esp_lv_adapter, as the Waveshare P4 3.5 board does.
+ * the panel driver, DPI timings and touch driver to match (the GT911's, or
+ * esp_lcd_touch_st7123 for both ST712x parts), so this board drives the
+ * display through the BSP's low-level handles, reads touch through the
+ * BSP's touch handle and runs LVGL through esp_lv_adapter, as the Waveshare
+ * P4 3.5 board does.
  *
  * The panel is portrait-native; the UI runs landscape (1280x720) through
  * the adapter's 90-degree rotation. There is no talk key: the power
@@ -34,10 +36,11 @@
  * amp P1, LCD enable P4, touch enable P5) and 0x44 (C6 3V3 rail P0, USB
  * 5V P3, power-off pulse P4, quick-charge P5 active low, charge status
  * P6, charge enable P7). Pin facts: the BSP's m5stack_tab5.h, M5Stack's
- * Tab5 documentation, and the espp Tab5 component.
+ * Tab5 documentation, and the espp Tab5 component. The touch range, the
+ * ST7123's reads and the charge state from the gauge's current follow
+ * M5Stack's own code (M5GFX's Touch_ST7123 and board_detect, M5Unified's
+ * Power_Class).
  */
-#include <stdlib.h>
-
 #include "bsp/esp-bsp.h"
 #include "bsp/display.h"
 #include "bsp/touch.h"
@@ -46,6 +49,7 @@
 #include "esp_check.h"
 #include "esp_io_expander.h"
 #include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_io_interface.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_touch.h"
 #include "esp_idf_version.h"
@@ -59,8 +63,10 @@
 #include "muse_adapter_draw.h"
 #include "muse_audio.h"
 #include "muse_board.h"
-#include "muse_lcd_touch_read.h"
+#include "muse_lcd_touch_report.h"
 #include "muse_mem.h"
+#include "muse_press_order.h"
+#include "muse_touch_cache.h"
 
 static const char *TAG = "board";
 
@@ -69,9 +75,10 @@ static const char *TAG = "board";
 #define BOOT_GPIO GPIO_NUM_35
 #define BACKLIGHT_GPIO GPIO_NUM_22
 
-/* The second expander (0x44): the C6 rail, charging and power-off. */
+/* The second expander (0x44): the C6 rail, charging and power-off. Its P6,
+ * the IP2326's status line, goes unread: it marks only the trickle and
+ * constant-current stages (M5Unified), so the gauge's current tells charging. */
 #define EXP1_CHARGE_EN IO_EXPANDER_PIN_NUM_7
-#define EXP1_CHG_STAT IO_EXPANDER_PIN_NUM_6
 #define EXP1_QUICK_CHARGE IO_EXPANDER_PIN_NUM_5
 #define EXP1_POWER_OFF IO_EXPANDER_PIN_NUM_4
 
@@ -85,6 +92,11 @@ static const char *TAG = "board";
 #define INA226_CONFIG 0x4527
 /* CAL for a 100 uA current LSB across 5 mOhm: 0.00512 / (0.0001 * 0.005). */
 #define INA226_CAL 10240
+/* Under this the bus reads no 2S pack: the bay is empty. */
+#define TAB5_PACK_MV 4000
+/* The pack's current, either way, under which it neither charges nor
+ * discharges (M5Unified's 10 mA), in Muse's 100 uA. */
+#define TAB5_IDLE_100UA 100
 
 static i2c_master_dev_handle_t s_ina226;
 static esp_lcd_panel_handle_t s_panel;
@@ -114,6 +126,8 @@ static int ina226_bus_mv(void)
     return (int)raw * 5 / 4;    /* 1.25 mV per LSB */
 }
 
+/* The gauge set up, or no gauge at all: one whose setup failed reads no
+ * calibrated current, so it gives no readings. */
 static esp_err_t ina226_init(void)
 {
     const i2c_device_config_t dev_cfg = {
@@ -122,9 +136,15 @@ static esp_err_t ina226_init(void)
         .scl_speed_hz = 400000,
     };
     ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(bsp_i2c_get_handle(), &dev_cfg, &s_ina226), TAG, "ina226 add");
-    ESP_RETURN_ON_ERROR(ina226_write(INA226_REG_CONFIG, INA226_CONFIG), TAG, "ina226 config");
-    ESP_RETURN_ON_ERROR(ina226_write(INA226_REG_CAL, INA226_CAL), TAG, "ina226 cal");
-    return ESP_OK;
+    esp_err_t err = ina226_write(INA226_REG_CONFIG, INA226_CONFIG);
+    if (err == ESP_OK) {
+        err = ina226_write(INA226_REG_CAL, INA226_CAL);
+    }
+    if (err != ESP_OK) {
+        i2c_master_bus_rm_device(s_ina226);
+        s_ina226 = NULL;
+    }
+    return err;
 }
 
 static esp_err_t exp1_set(uint32_t pin, int level)
@@ -172,26 +192,23 @@ static esp_err_t init(void)
     gpio_config(&rst_cfg);
     gpio_set_level(15, 1);
 
-    /* Charging only with a battery in the bay, so the charger doesn't
-     * retry into an empty slot. */
-    {
-        esp_io_expander_handle_t exp = bsp_io_expander1_init();
-        if (exp) {
-            esp_io_expander_set_dir(exp, EXP1_CHARGE_EN, IO_EXPANDER_OUTPUT);
-            esp_io_expander_set_dir(exp, EXP1_QUICK_CHARGE, IO_EXPANDER_OUTPUT);
-        }
+    if (ina226_init() != ESP_OK) {
+        ESP_LOGW(TAG, "INA226 unavailable: no battery status");
     }
     /* Stock M5Unified leaves nCHG_QC_EN low (quick charge on); with
      * push-pull driving, QC-off makes the charger cycle. */
-    exp1_set(EXP1_QUICK_CHARGE, 0);
-    if (ina226_init() == ESP_OK) {
-        int mv = ina226_bus_mv();
-        if (mv > 4000) {
-            /* Stock M5Unified drives CHG_EN (P7) high to charge. */
-            exp1_set(EXP1_CHARGE_EN, 1);
-        }
-    } else {
-        ESP_LOGW(TAG, "INA226 unavailable: no battery status");
+    esp_err_t qc = exp1_set(EXP1_QUICK_CHARGE, 0);
+    /* Charging only with a pack the gauge reads, so the charger doesn't
+     * retry into an empty bay; otherwise off, whatever an earlier boot left
+     * (the expander keeps its outputs across a restart). CHG_EN (P7) high
+     * charges, as in stock M5Unified. */
+    int mv = ina226_bus_mv();
+    bool charge = mv >= TAB5_PACK_MV;
+    esp_err_t en = exp1_set(EXP1_CHARGE_EN, charge);
+    if (qc != ESP_OK || en != ESP_OK) {
+        ESP_LOGW(TAG, "charge control: quick charge %s, enable %s", esp_err_to_name(qc), esp_err_to_name(en));
+    } else if (!charge) {
+        ESP_LOGI(TAG, "no pack read (%d mV): charging off", mv);
     }
     return ESP_OK;
 }
@@ -206,99 +223,128 @@ static void safe_display_off(void)
     muse_board_pin_hold(BACKLIGHT_GPIO, 0);
 }
 
-/* Touch polling on its own task: the ST7123 shares the BSP I2C bus with
- * the audio codecs, and a hung I2C transaction in LVGL's read would freeze
- * the UI loop. LVGL reads this cache. */
-static esp_lcd_touch_handle_t s_tp_poll;
-static esp_lcd_touch_point_data_t s_tp_pts[5];
-static uint8_t s_tp_count;
-static volatile int s_tp_report;   /* muse_lcd_report_t */
-static volatile uint32_t s_tp_seq;
-static volatile int64_t s_tp_last_us;
+/*
+ * Touch, through the BSP's driver for the controller it found (the GT911, or
+ * esp_lcd_touch_st7123 for the ST7123 and ST7121), polled on a task of its own
+ * as on the S3 1.46 and the Watcher (muse_touch_cache.h): it shares the BSP's
+ * I2C bus with the codecs and the gauge, so a slow transfer never holds up
+ * LVGL, whose read takes the last poll. Each poll reads the controller whether
+ * or not its interrupt line is asserted, as M5GFX's Touch_ST7123 does: the
+ * ST7123's line goes high between reports with a finger held, so it can't
+ * tell a lift. A lift takes TP_LIFT_MS of polls that find no finger (about
+ * three of the panel's 17 ms frames at the BSP's ST7123 timing): a tap is
+ * reported at its length, and a held finger stays down through a poll that
+ * falls between reports. The GT911's reads with no new report
+ * (muse_lcd_touch_report.h) let its last report stand, except after a
+ * failed read.
+ */
+#define TP_LIFT_MS 60      /* touch reads empty this long before the finger counts as lifted */
+#define TP_POLL_MS 10      /* between touch polls while a finger is down or not yet lifted */
+#define TP_IDLE_POLL_MS 20 /* and while not: at most half TP_LIFT_MS (muse_touch_cache.h) */
+/* Every revision's controller reports the portrait panel: x 0-719, y 0-1279
+ * (M5GFX's Tab5 touch range). */
+#define TP_RAW_W 720
+#define TP_RAW_H 1280
+/* esp_lcd_touch_st7123 reads the controller's report count (0x0009), then that
+ * many 7-byte reports into room for ten (the most the controller sends). */
+#define ST7123_REG_MAX_TOUCHES 0x0009
+#define ST7123_REPORTS 10
 
-static void tab5_touch_poll_task(void *arg)
+static esp_lcd_touch_handle_t s_tp;
+static TaskHandle_t s_tp_task;
+static portMUX_TYPE s_tp_lock = portMUX_INITIALIZER_UNLOCKED;
+static esp_lcd_touch_point_data_t s_tp_point;
+static muse_touch_cache_t s_tp_cache;
+static bool s_tp_finger;   /* the last report's: a finger (the poll task's own) */
+static bool s_tp_unsure;   /* a read failed since the last report (the poll task's own) */
+
+/* A report count over ten is a frame the controller can't send: a failed read,
+ * and its reports go unread (the driver would read them past its buffer). */
+static esp_err_t (*s_tp_rx)(esp_lcd_panel_io_t *io, int lcd_cmd, void *param, size_t param_size);
+
+static esp_err_t tp_rx_param(esp_lcd_panel_io_t *io, int lcd_cmd, void *param, size_t param_size)
+{
+    esp_err_t err = s_tp_rx(io, lcd_cmd, param, param_size);
+    if (err == ESP_OK && lcd_cmd == ST7123_REG_MAX_TOUCHES && param_size == 1
+        && *(const uint8_t *)param > ST7123_REPORTS) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    return err;
+}
+
+/* The adapter turns the picture, not touch: portrait to the UI's landscape,
+ * a point past the panel's edge kept on it. */
+static esp_lcd_touch_point_data_t tp_landscape(esp_lcd_touch_point_data_t p)
+{
+    uint16_t x = p.x < TP_RAW_W ? p.x : TP_RAW_W - 1;
+    uint16_t y = p.y < TP_RAW_H ? p.y : TP_RAW_H - 1;
+    p.x = y;
+    p.y = TP_RAW_W - 1 - x;
+    return p;
+}
+
+/* One poll of the panel, made after reading seq, the prompt's showing (no
+ * finger in it, none after this showing). Returns whether the finger's lift
+ * needs polls close together. */
+static bool tp_poll(uint32_t seq)
+{
+    esp_lcd_touch_point_data_t p;
+    uint8_t n = 0;
+    muse_lcd_report_t r = muse_lcd_touch_fetch(s_tp, &p, &n, 1);
+    int64_t now = esp_timer_get_time();
+    if (r == MUSE_LCD_REPORT_NEW) {
+        s_tp_finger = n > 0;
+        s_tp_unsure = false;
+    } else if (r == MUSE_LCD_REPORT_FAILED) {
+        s_tp_unsure = true;
+    }
+    /* Nothing new: the last report, unless a read failed since (it may have
+     * taken the report that came after). */
+    bool ok = r == MUSE_LCD_REPORT_NEW || (r == MUSE_LCD_REPORT_SAME && !s_tp_unsure);
+    taskENTER_CRITICAL(&s_tp_lock);
+    if (r == MUSE_LCD_REPORT_NEW && n) {
+        s_tp_point = tp_landscape(p);
+    }
+    muse_touch_cache_poll(&s_tp_cache, ok, ok && s_tp_finger, now, TP_LIFT_MS, seq);
+    bool held = muse_touch_cache_held(&s_tp_cache);
+    taskEXIT_CRITICAL(&s_tp_lock);
+    return held;
+}
+
+static void tp_task(void *arg)
 {
     (void)arg;
     for (;;) {
-        esp_lcd_touch_point_data_t pts[5];
-        uint8_t n = 0;
-        muse_lcd_report_t r = MUSE_LCD_REPORT_SAME;
-        uint8_t adv = 0;
-        /* Only read when INT (GPIO23) is asserted; reading with no
-         * report pending wedges the controller. INT deasserted is
-         * finger up: report the release. */
-        if (gpio_get_level(GPIO_NUM_23) != 0) {
-            n = 0;
-            r = MUSE_LCD_REPORT_NEW;
-        } else if (
-            esp_lcd_panel_io_rx_param(s_tp_poll->io, 0x0010, &adv, 1) == ESP_OK && (adv & 0x08)) {
-            uint8_t mx = 0;
-            esp_lcd_panel_io_rx_param(s_tp_poll->io, 0x0009, &mx, 1);
-            /* Consume the full 10-report buffer (70 bytes); a partial
-             * read leaves the report pending forever. */
-            uint8_t raw[70] = {0};
-            if (esp_lcd_panel_io_rx_param(s_tp_poll->io, 0x0014, raw, 70) == ESP_OK) {
-                /* ST7123 down flag is bit 7 (0x80 held, 0x00 released). */
-                if (raw[0] & 0x80) {
-                    pts[0].x = ((raw[0] & 0x3f) << 8) | raw[1];
-                    pts[0].y = (raw[2] << 8) | raw[3];
-                    pts[0].strength = raw[4];
-                    n = 1;
-                }
-                r = MUSE_LCD_REPORT_NEW;
-            }
-        }
-        /* The adapter does not rotate touch points for ROTATE_90; map
-         * portrait (720x1280) to landscape (1280x720). */
-        for (int i = 0; i < n; i++) {
-            uint16_t rx = pts[i].x, ry = pts[i].y;
-            pts[i].x = ry;
-            pts[i].y = 719 - rx;
-        }
-        /* Release debounce: INT flickers during a hold, so keep
-         * reporting the last point until 600 ms pass with no down
-         * report. */
-        static esp_lcd_touch_point_data_t held_pt;
-        static int64_t held_us;
-        if (n > 0) {
-            held_pt = pts[0];
-            held_us = esp_timer_get_time();
-        } else if (held_us && esp_timer_get_time() - held_us < 600000) {
-            pts[0] = held_pt;
-            n = 1;
-            r = MUSE_LCD_REPORT_SAME;
-        } else {
-            held_us = 0;
-        }
-        memcpy(s_tp_pts, pts, sizeof(pts));
-        s_tp_count = n;
-        s_tp_report = (int)r;
-        s_tp_last_us = esp_timer_get_time();
-        s_tp_seq++;
-        vTaskDelay(pdMS_TO_TICKS(20));
+        bool held = tp_poll(muse_link_prompt_seq());
+        /* Sooner when a prompt arms and the last poll was before it (tp_read). */
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(held ? TP_POLL_MS : TP_IDLE_POLL_MS));
     }
 }
 
-static esp_err_t tab5_touch_read(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *points,
-                                 uint8_t *count, uint8_t max_count, void *ctx)
+static esp_err_t tp_read(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *points, uint8_t *count,
+                         uint8_t max_count, void *ctx)
 {
     (void)tp;
     (void)ctx;
-    static uint32_t seen_seq;
-    static esp_lcd_touch_point_data_t last[5];
-    static uint8_t last_count;
-    int64_t age = esp_timer_get_time() - s_tp_last_us;
-    bool fresh = s_tp_seq != seen_seq && age < 200000;
-    seen_seq = s_tp_seq;
-    if (fresh && s_tp_report == MUSE_LCD_REPORT_NEW) {
-        last_count = s_tp_count < max_count ? s_tp_count : max_count;
-        memcpy(last, s_tp_pts, last_count * sizeof(*points));
-        muse_input_touch_read_failed(false);
-    } else if (age >= 200000) {
-        muse_input_touch_read_failed(true);   /* poll task stalled: no read */
+    taskENTER_CRITICAL(&s_tp_lock);
+    points[0] = s_tp_point;
+    *count = s_tp_cache.down && max_count;
+    uint32_t up_seq = s_tp_cache.up_seq, read_seq = s_tp_cache.read_seq;
+    lv_indev_t *indev = lv_indev_active();   /* LVGL's read of this panel, or NULL (the arming's) */
+    bool lost = s_tp_cache.lost && indev;
+    if (lost) {
+        s_tp_cache.lost = false;
     }
-    *count = last_count < max_count ? last_count : max_count;
-    memcpy(points, last, *count * sizeof(*points));
+    taskEXIT_CRITICAL(&s_tp_lock);
+    if (lost) {
+        lv_indev_wait_release(indev);   /* ended by failed polls: no click */
+    }
+    /* The last poll's, not a read now: it counts as up only after the showing read before that poll, and the touch
+     * counts as read under a showing only once a poll under it has worked. */
+    muse_input_touch_cached(up_seq, read_seq);
+    if (read_seq != muse_link_prompt_seq() && s_tp_task) {
+        xTaskNotifyGive(s_tp_task);   /* a showing since: the panel read now, by its poller */
+    }
     return ESP_OK;
 }
 
@@ -342,17 +388,22 @@ static lv_display_t *display_start(lv_indev_t **touch)
     }
 
     const bsp_touch_config_t tc = { 0 };
-    esp_lcd_touch_handle_t tp;
-    if (bsp_touch_new(&tc, &tp) != ESP_OK) {
+    if (bsp_touch_new(&tc, &s_tp) != ESP_OK) {
+        ESP_LOGE(TAG, "touch");
         return NULL;
     }
-    /* Poll it, as on the other boards: a failed read is no lift. The GT911
-     * revision's INT is held low by the BSP, and polling suits both. */
-    tp->config.int_gpio_num = GPIO_NUM_NC;
-    s_tp_poll = tp;
-    xTaskCreatePinnedToCore(tab5_touch_poll_task, "tab5_touch", 4096, NULL, 4, NULL, 0);
-    esp_lv_adapter_touch_config_t ic = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, tp);
-    ic.callbacks.custom_touch_read = tab5_touch_read;
+    /* Polled (tp_task), so LVGL reads the cache on every tick: the GT911
+     * revision's INT is held low by the BSP, and the ST712x's can't tell a
+     * lift. */
+    s_tp->config.int_gpio_num = GPIO_NUM_NC;
+    s_tp_rx = s_tp->io->rx_param;
+    s_tp->io->rx_param = tp_rx_param;
+    if (xTaskCreatePinnedToCore(tp_task, "touch", 4096, NULL, MUSE_UI_PRIORITY, &s_tp_task, !MUSE_UI_CORE) != pdPASS) {
+        ESP_LOGE(TAG, "touch task");
+        return NULL;
+    }
+    esp_lv_adapter_touch_config_t ic = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
+    ic.callbacks.custom_touch_read = tp_read;
     *touch = esp_lv_adapter_register_touch(&ic);
     return *touch && esp_lv_adapter_start() == ESP_OK ? disp : NULL;
 }
@@ -435,39 +486,40 @@ static int battery_pct_from_mv(int mv)
     return 100;
 }
 
+/* One reading from the gauge: the bus (the pack) in mV and the current
+ * register, positive while the pack discharges, as it's wired. The pack
+ * charges or discharges by its current, past 10 mA either way (M5Unified's
+ * rule). USB is in unless the pack discharges: on USB the board runs from it
+ * and the pack charges or rests (charging done or off, it reads idle), and
+ * with the bay empty only USB can power it. */
+static void tab5_power_from(int bus_mv, int16_t raw_current, muse_power_t *out)
+{
+    if (bus_mv < TAB5_PACK_MV) {
+        out->battery_pct = -1;
+        out->battery_mv = 0;
+        out->charging = false;
+        out->usb = true;
+        out->has_current = false;
+        return;
+    }
+    out->battery_mv = bus_mv;
+    out->battery_pct = battery_pct_from_mv(bus_mv);
+    out->current_100ua = -(int)raw_current;   /* the calibrated LSB is 100 uA, Muse's unit; Muse counts charge up */
+    out->has_current = true;
+    out->charging = out->current_100ua > TAB5_IDLE_100UA;
+    out->usb = out->current_100ua >= -TAB5_IDLE_100UA;
+}
+
+/* Both registers or no reading: USB is read from the current. */
 static esp_err_t read_power(muse_power_t *out)
 {
-    int mv = ina226_bus_mv();
-    ESP_RETURN_ON_FALSE(mv >= 0, ESP_ERR_INVALID_STATE, TAG, "ina226");
-    out->battery_mv = mv;
-
-    uint16_t raw_current;
-    if (ina226_read(INA226_REG_CURRENT, &raw_current) == ESP_OK) {
-        /* The gauge reads positive while discharging; Muse counts the
-         * other way. The calibrated LSB is 100 uA, Muse's unit. */
-        out->current_100ua = -(int)(int16_t)raw_current;
-        out->has_current = true;
+    uint16_t bus, current;
+    if (!s_ina226) {
+        return ESP_ERR_INVALID_STATE;   /* no gauge (init said so) */
     }
-
-    /* IP2326 CHG_STAT on expander 0x44 P6: low while charging. */
-    bool chg_stat_low = false;
-    esp_io_expander_handle_t exp = bsp_io_expander1_init();
-    if (exp && esp_io_expander_set_dir(exp, EXP1_CHG_STAT, IO_EXPANDER_INPUT) == ESP_OK) {
-        uint32_t level = 0;
-        if (esp_io_expander_get_level(exp, EXP1_CHG_STAT, &level) == ESP_OK) {
-            chg_stat_low = (level & EXP1_CHG_STAT) == 0;
-        }
-    }
-
-    bool charging_now = chg_stat_low || (out->has_current && out->current_100ua > 0);
-    out->charging = charging_now;
-    out->usb = charging_now;
-    if (mv < 4000) {
-        out->battery_pct = -1;     /* no battery in the bay */
-        out->battery_mv = 0;
-        return ESP_OK;
-    }
-    out->battery_pct = battery_pct_from_mv(mv);
+    ESP_RETURN_ON_ERROR(ina226_read(INA226_REG_BUS_V, &bus), TAG, "gauge bus");
+    ESP_RETURN_ON_ERROR(ina226_read(INA226_REG_CURRENT, &current), TAG, "gauge current");
+    tab5_power_from((int)bus * 5 / 4, (int16_t)current, out);   /* 1.25 mV per LSB */
     return ESP_OK;
 }
 
@@ -495,6 +547,7 @@ static const muse_board_t s_board = {
     .touch = true,
     .touch_talk = true,         /* the screen's microphone; no talk key */
     .pairing_on_screen = true,  /* pairing confirms on-screen, not by a talk press */
+    .talk_button = "screen microphone",
     .talk_hint = { LV_ALIGN_BOTTOM_RIGHT, -24, -24 },   /* clear of the speaker circle, top-left */
     .diagonal_in = 5.0f,
     .panel_w_mm = 110.0,        /* derived from the 5" diagonal at 1280:720 */
@@ -513,11 +566,10 @@ static const muse_board_t s_board = {
     .audio_power = audio_power,
     .poll_buttons = poll_buttons,
     .read_power = read_power,
-    .charged = MUSE_CHARGED_PERCENT,    /* CHG_STAT's done state is unverified */
+    .charged = MUSE_CHARGED_PERCENT,    /* percent fallback: the IP2326's status line has no done state */
     .power_off = power_off,
-    /* Low-battery shutdown: 6.2 V on the 2S pack (3.1 V per cell), above
-     * the IP2326's own cutoff. Unmeasured: devices/m5stack-tab5.md. */
-    .battery_shutdown_mv = 6200,
+    /* No low-battery shutdown (battery_shutdown_mv 0) until the gauge's
+     * reading is checked against a meter (devices/README.md). */
 };
 
 const muse_board_t *muse_board_get(void)

@@ -546,7 +546,8 @@ static void armings_at_once(void) {
     assert(confirms == 1 && !pending);
 }
 
-/* A panel polled on a task of its own, whose LVGL read returns the last poll (muse_touch_cache.h: S3 1.46, Watcher).
+/* A panel polled on a task of its own, whose LVGL read returns the last poll (muse_touch_cache.h: S3 1.46, Watcher,
+ * Tab5).
  * The arming's touch read gets the cached sample: the keys arm the prompt at once, but the touch isn't read under it
  * until that task has read the panel. The finger goes down just before the prompt arms, before that task polls again:
  * the cached lift counts only from the showing read before that poll, so the touch confirms nothing. A failed poll is
@@ -3229,6 +3230,149 @@ static void vocat_touch(void) {
 }
 #endif
 
+/* The M5Stack Tab5 (board_m5stack_tab5.c): the BSP's touch driver, the ST7123's or the GT911's, polled on a task of its
+ * own into muse_touch_cache.h, LVGL's read taking the last poll; pairing confirms on the screen's Confirm. */
+static void tab5_poll(int64_t ms) { clock_us = ms * 1000; (void)tab5_tp_poll(muse_link_prompt_seq()); }
+static void tab5_polls(int64_t from, int64_t to) { for (int64_t ms = from; ms < to; ms += 10) tab5_poll(ms); }
+static int tab5_lvgl(void) {
+    static lv_indev_t indev;
+    lv_indev_data_t d = { .state = LV_INDEV_STATE_RELEASED };
+    s_active_indev = &indev;
+    read_cb(&indev, &d);
+    s_active_indev = NULL;
+    lv_process(d.state);
+    return d.state;
+}
+static bool tab5_arm_read(void) { tab5_lvgl(); return true; }
+/* From boot: lifted, and known up, by TP_LIFT_MS of empty polls (100 to 190 ms). */
+static void tab5_reset(int kind) {
+    reset();
+    board.touch = true;
+    board.pairing_on_screen = true;
+    s_board_read = tab5_lvgl_read;
+    muse_input_set_arm_touch_read(tab5_arm_read);
+    tab5_install();
+    tp_finger = tp_fail = tp_stale = tp_overcount = false;
+    adp_kind = kind;
+    adp_points = 0;
+    memset(&tab5_s_tp_cache, 0, sizeof(tab5_s_tp_cache));
+    tab5_s_tp_finger = tab5_s_tp_unsure = false;
+    lv_reset();
+    lv_on_click = click_confirm;
+    tab5_polls(100, 200);
+    tab5_lvgl();
+}
+static void tab5_touch_order(void) {
+    /* The finger goes down just before the prompt shows, before the poller reads it: the arming's read takes the
+     * cached lift from before the prompt, so the touch isn't read under it yet; the poller's next read finds the
+     * finger, never seen up under the prompt, and its lift on Confirm clicks but confirms nothing. Lifted, a tap
+     * confirms. */
+    tab5_reset(ADP_ST7123);
+    tp_finger = true;
+    prompt_up(); muse_link_prompt_shown();
+    assert(muse_link_prompt_armed() && !muse_input_touch_now());
+    tab5_poll(200);
+    assert(tab5_lvgl() == LV_INDEV_STATE_PRESSED);
+    assert(muse_input_touch_now() == muse_link_prompt_seq() && !confirms && pending);
+    tp_finger = false;
+    tab5_polls(210, 280);
+    int clicks = lv_clicks;
+    assert(tab5_lvgl() == LV_INDEV_STATE_RELEASED && lv_clicks == clicks + 1 && !confirms && pending);
+    tp_finger = true; tab5_poll(280); tab5_lvgl();
+    tp_finger = false; tab5_polls(290, 360);
+    assert(tab5_lvgl() == LV_INDEV_STATE_RELEASED && confirms == 1 && !pending);
+
+    /* The GT911 (the ILI9881C revision): its reads with nothing new let the last report stand, so an idle panel's
+     * read under the prompt is a read up, and the first tap confirms; a finger stays down between its reports. */
+    tab5_reset(ADP_GT911);
+    tp_stale = true;
+    tab5_polls(200, 300); tab5_lvgl();
+    prompt_up(); muse_link_prompt_shown();
+    assert(!muse_input_touch_now());
+    tab5_poll(300); tab5_lvgl();
+    assert(muse_input_touch_now() == muse_link_prompt_seq());
+    tp_stale = false; tp_finger = true; tab5_poll(310);
+    assert(tab5_lvgl() == LV_INDEV_STATE_PRESSED);
+    tp_stale = true; tab5_polls(320, 500);
+    assert(tab5_lvgl() == LV_INDEV_STATE_PRESSED && !confirms);
+    tp_stale = false; tp_finger = false; tab5_poll(500);
+    tp_stale = true; tab5_polls(510, 570);
+    assert(tab5_lvgl() == LV_INDEV_STATE_RELEASED && confirms == 1 && !pending);
+    muse_input_set_arm_touch_read(NULL);
+    lv_on_click = NULL;
+}
+/* A tap is pressed from its first report to TP_LIFT_MS after its last, whatever the controller's interrupt line did:
+ * a 100 ms tap on the ST7123, every other poll falling between its reports (no coordinates), is one press of 100 to
+ * 160 ms, short of a talk hold (TALK_HOLD_MS, 250) and LVGL's long press. A finger held a second stays one press
+ * through the polls between reports. */
+static void tab5_tap_length(void) {
+    tab5_reset(ADP_ST7123);
+    lv_on_click = NULL;
+    for (int hold = 100; hold <= 1000; hold += 900) {
+        int presses = lv_presses, clicks = lv_clicks;
+        int64_t start = 1000 + hold * 2, down_at = -1, up_at = -1;
+        for (int64_t ms = start; ms < start + hold + 200; ms += 10) {
+            tp_finger = ms < start + hold;
+            tp_stale = tp_finger && (ms / 10) % 2;
+            tab5_poll(ms);
+            int state = tab5_lvgl();
+            if (state == LV_INDEV_STATE_PRESSED && down_at < 0) down_at = ms;
+            if (state == LV_INDEV_STATE_RELEASED && down_at >= 0 && up_at < 0) up_at = ms;
+        }
+        assert(down_at == start && up_at - down_at >= hold && up_at - down_at <= hold + 60);
+        assert(lv_presses == presses + 1 && lv_clicks == clicks + 1);
+    }
+    muse_input_set_arm_touch_read(NULL);
+}
+/* Polls that keep failing with a finger down (the bus gone) end its press as lost TP_LIFT_MS after its last report: no
+ * click, and no talk held on. Read again before it lifts, the finger is that press, not a new one. A report count over
+ * the ST7123's ten is a failed read (its reports go unread). On the GT911 a read with nothing new after a failed read is
+ * no read either, so a press whose lift a failed read may have taken ends as lost too. */
+static void tab5_failed_polls(void) {
+    tab5_reset(ADP_ST7123);
+    lv_on_click = NULL;
+    tp_finger = true; tab5_poll(200);
+    assert(tab5_lvgl() == LV_INDEV_STATE_PRESSED);
+    int lost = presses_lost, presses = lv_presses, clicks = lv_clicks;
+    tp_fail = true;
+    tab5_polls(210, 260);
+    assert(tab5_lvgl() == LV_INDEV_STATE_PRESSED);
+    tab5_polls(260, 280);
+    assert(tab5_lvgl() == LV_INDEV_STATE_RELEASED && presses_lost == lost + 1 && lv_clicks == clicks);
+    tp_fail = false;
+    tab5_poll(280);
+    assert(tab5_lvgl() == LV_INDEV_STATE_RELEASED && lv_presses == presses);
+    tp_finger = false; tab5_polls(290, 360); tab5_lvgl();
+    tp_finger = true; tab5_poll(360);
+    assert(tab5_lvgl() == LV_INDEV_STATE_PRESSED && lv_presses == presses + 1);
+
+    tab5_reset(ADP_ST7123);
+    tp_finger = tp_overcount = true;
+    tab5_poll(200);
+    assert(tab5_lvgl() == LV_INDEV_STATE_RELEASED && muse_touch_cache_held(&tab5_s_tp_cache));
+    tp_overcount = false;
+    tab5_poll(210);
+    assert(tab5_lvgl() == LV_INDEV_STATE_PRESSED);
+
+    tab5_reset(ADP_GT911);
+    tp_finger = true; tab5_poll(200);
+    assert(tab5_lvgl() == LV_INDEV_STATE_PRESSED);
+    lost = presses_lost;
+    tp_fail = true; tab5_poll(210);
+    tp_fail = false; tp_stale = true;
+    tab5_polls(220, 260);
+    assert(tab5_lvgl() == LV_INDEV_STATE_PRESSED);
+    tab5_polls(260, 280);
+    assert(tab5_lvgl() == LV_INDEV_STATE_RELEASED && presses_lost == lost + 1);
+
+    /* The controllers report the portrait panel; a point past its edge lands on the landscape screen's edge. */
+    adp_point_t pt = tab5_tp_landscape((adp_point_t){ 800, 1400 });
+    assert(pt.x == 1279 && pt.y == 0);
+    pt = tab5_tp_landscape((adp_point_t){ 0, 0 });
+    assert(pt.x == 0 && pt.y == 719);
+    muse_input_set_arm_touch_read(NULL);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "debouncing")) debouncing_when_the_prompt_arms();
@@ -3314,6 +3458,9 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "impossible_counts")) impossible_counts();
     else if (!strcmp(argv[1], "cache_failed_idle")) cache_failed_idle();
     else if (!strcmp(argv[1], "cache_stall_idle")) cache_stall_idle();
+    else if (!strcmp(argv[1], "tab5_touch_order")) tab5_touch_order();
+    else if (!strcmp(argv[1], "tab5_tap_length")) tab5_tap_length();
+    else if (!strcmp(argv[1], "tab5_failed_polls")) tab5_failed_polls();
     else if (!strcmp(argv[1], "jc_lost_gesture")) jc_lost_gesture();
     else if (!strcmp(argv[1], "ft_dropped_points")) ft_dropped_points();
     else if (!strcmp(argv[1], "s216_click")) s216_click();
@@ -3406,7 +3553,7 @@ typedef struct { struct { int int_gpio_num; } config; adp_io_t *io; } adp_touch_
 typedef adp_touch_t *adp_handle_t;
 static bool tp_stale;   /* no new report since the last: the GT911's and TT21100's empty reads, the CST9220's ACK-only frame,
                          * the SPD2010's touch firmware not yet running */
-enum { ADP_FT5X06, ADP_GT911, ADP_TT21100, ADP_CST816S, ADP_CST9217, ADP_CST9220, ADP_SPD2010 };
+enum { ADP_FT5X06, ADP_GT911, ADP_TT21100, ADP_CST816S, ADP_CST9217, ADP_CST9220, ADP_SPD2010, ADP_ST7123 };
 static int adp_kind, adp_points;
 static uint8_t adp_wire[16];   /* what the panel answers */
 static int adp_bus_rx(adp_io_t *io, int cmd, void *param, size_t n) {
@@ -3460,6 +3607,23 @@ static int adp_read_data(adp_handle_t tp) {
         if (tp->io->rx_param(tp->io, -1, f, 4) != ESP_OK) return -1;
         adp_points = (f[1] & 0x60) ? 0 : f[0] & 1;
         return ESP_OK;
+    case ADP_ST7123: {   /* esp_lcd_touch_st7123 1.0.2: 0x0010 bit 3, coordinates in this read (none between reports,
+                          * tp_stale, with a finger down); then 0x0009 the report count and 0x0014 that many 7-byte reports,
+                          * bit 7 of each one's first byte its valid bit, read into room for ten; no coordinates: no points */
+        int err;
+        adp_wire[0] = finger && !tp_stale ? 0x08 : 0;
+        if ((err = tp->io->rx_param(tp->io, 0x0010, f, 1)) != ESP_OK) return err;
+        adp_points = 0;
+        if (!(f[0] & 0x08)) return ESP_OK;
+        adp_wire[0] = tp_overcount ? 40 : 10;
+        if ((err = tp->io->rx_param(tp->io, 0x0009, f, 1)) != ESP_OK) return err;
+        assert(f[0] <= 10);   /* the driver would read past its ten */
+        memset(adp_wire, 0, sizeof(adp_wire));
+        adp_wire[0] = 0x80;   /* report 0: valid */
+        if ((err = tp->io->rx_param(tp->io, 0x0014, f, 7)) != ESP_OK) return err;
+        adp_points = f[0] >> 7;
+        return ESP_OK;
+    }
     default:   /* FT5x06, 0x02: the count, current; 0 or over 5: its points left as they are */
         adp_wire[0] = tp_junk ? 0xFF : tp_overcount ? 3 : finger;
         if (tp->io->rx_param(tp->io, 0x02, f, 1) != ESP_OK) return -1;
@@ -3677,6 +3841,34 @@ KEYBOARD_FAKES = r'''
 #define MUSE_BTN_RIGHT (1u << 7)
 enum { MUSE_MENU_BACK = 100, MUSE_MENU_UP, MUSE_MENU_DOWN, MUSE_MENU_LEFT, MUSE_MENU_RIGHT };
 #define NOTE_TOGGLED() false
+'''
+
+TAB5_FAKES = r'''
+/* The M5Stack Tab5's touch (board_m5stack_tab5.c): its poll task's poll and LVGL's read of the cache. */
+#ifndef taskENTER_CRITICAL
+#define taskENTER_CRITICAL(m) portENTER_CRITICAL(m)
+#define taskEXIT_CRITICAL(m) portEXIT_CRITICAL(m)
+#endif
+static uint32_t ulTaskNotifyTake(int clear, TickType_t wait) { (void)clear; (void)wait; return 0; }
+'''
+
+TAB5_READ = r'''
+/* The adapter's custom read (esp_lv_adapter_input_touch.c): a count is a press at the first point. */
+static void tab5_lvgl_read(lv_indev_t *indev, lv_indev_data_t *data) {
+    (void)indev;
+    adp_point_t p[5];
+    uint8_t count = 0;
+    (void)tab5_tp_read(&adp_panel, p, &count, 5, NULL);
+    data->state = count ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    if (count) data->point = (lv_point_t){ p[0].x, p[0].y };
+}
+/* display_start's: the BSP's touch handle, its IO's reads through the board's report-count check. */
+static void tab5_install(void) {
+    if (tab5_s_tp) return;
+    tab5_s_tp = &adp_panel;
+    tab5_s_tp_rx = adp_io.rx_param;
+    adp_io.rx_param = tab5_tp_rx_param;
+}
 '''
 
 TAP_CONFIRM_FAKES = r'''
@@ -4822,6 +5014,14 @@ class PairingFreshPress(unittest.TestCase):
         code += block(echoear, "/* A read that works with no finger", "#else\n#define TOUCH_REG_NO_AUTO_SLEEP")
         code += block(echoear, "static void touch_read(lv_indev_t", "static unsigned poll_buttons(").replace(
             "static void touch_read(", "static void vocat_touch_read(", 1) + "\n#endif\n#undef muse_lcd_touch_fetch\n"
+        tab5 = block((MUSE / "boards/board_m5stack_tab5.c").read_text(), "#define TP_LIFT_MS",
+                     "\nstatic lv_display_t *display_start(")
+        tab5 = re.sub(r"\b(s_tp\w*|tp_(?:rx_param|landscape|poll|task|read)|TP_\w+|ST7123_\w+)\b",
+                      lambda m: "tab5_" + m[1], tab5)
+        code += TAB5_FAKES + re.sub(
+            r"\b(esp_lcd_touch_handle_t|esp_lcd_touch_point_data_t|esp_lcd_panel_io_t|esp_err_t)\b",
+            lambda m: {"esp_lcd_touch_handle_t": "adp_handle_t", "esp_lcd_touch_point_data_t": "adp_point_t",
+                       "esp_lcd_panel_io_t": "adp_io_t", "esp_err_t": "int"}[m[1]], tab5) + TAB5_READ
         code += MUSE_CASES
         (out / "muse.c").write_text(code)
         flags = ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-g", "-I", str(MUSE),
@@ -5129,6 +5329,15 @@ class PairingFreshPress(unittest.TestCase):
 
     def test_spd2010_cache_after_failed_polls_the_first_empty_poll_is_no_lift(self):
         self.run_case("cache_failed_idle")
+
+    def test_tab5_a_finger_down_before_the_prompt_never_confirms_on_screen(self):
+        self.run_case("tab5_touch_order")
+
+    def test_tab5_a_tap_is_pressed_for_its_length_not_held(self):
+        self.run_case("tab5_tap_length")
+
+    def test_tab5_failed_polls_end_a_press_as_lost(self):
+        self.run_case("tab5_failed_polls")
 
     def test_spd2010_cache_after_a_stall_the_first_empty_poll_is_no_lift(self):
         self.run_case("cache_stall_idle")

@@ -40,10 +40,10 @@ idf.py -B build-muse-m5stack-tab5 -DIDF_TARGET=esp32p4 -DSDKCONFIG_DEFAULTS="sdk
 ```
 
 The overlay targets P4 silicon v1.x (Tab5 units measure v1.3): it sets
-`CONFIG_ESP32P4_SELECTS_REV_LESS_V3`, `CONFIG_ESP32P4_REV_MIN_100` and
-240 MHz. A v3.x unit would need
-the Waveshare overlays' `REV_MIN_300` + 400 MHz instead; the overlay's
-lines are the only change.
+`CONFIG_ESP32P4_SELECTS_REV_LESS_V3`, `CONFIG_ESP32P4_REV_MIN_100`, a
+360 MHz CPU and 200 MHz PSRAM (ESP-IDF offers 250 MHz only from v3). A
+v3.x unit would need the Waveshare overlays' `REV_MIN_300` + 400 MHz
+instead; the overlay's lines are the only change.
 
 ## C6 coprocessor
 

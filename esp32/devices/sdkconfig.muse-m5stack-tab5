@@ -26,12 +26,13 @@ CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
 CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
 # Tab5 units ship v1.x silicon (v1.3 measured): a v3 image does not boot
-# on it, and IDF guarantees 360 MHz before v3.
+# on it, and IDF guarantees 360 MHz before v3 (and offers PSRAM at 250 MHz
+# only from v3).
 CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
 CONFIG_ESP32P4_REV_MIN_100=y
-CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_360=y
 CONFIG_SPIRAM=y
-CONFIG_SPIRAM_SPEED_250M=y
+CONFIG_SPIRAM_SPEED_200M=y
 CONFIG_SPIRAM_IGNORE_NOTFOUND=n
 # The DPI scans 1.8MB frame buffers in PSRAM 60 times a second. As on the
 # Waveshare P4 4.3: 128B cache lines, and code and rodata run from PSRAM
